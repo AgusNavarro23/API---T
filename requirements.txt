@@ -1,0 +1,11 @@
+# --- Motor de Extracción y NLP ---
+PyMuPDF
+spacy
+
+# --- Análisis de Datos y Excel ---
+pandas
+openpyxl
+
+# --- Backend (API REST) ---
+fastapi
+uvicorn[standard]
