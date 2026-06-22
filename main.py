@@ -1,13 +1,16 @@
-from fastapi import FastAPI, UploadFile, File
+from fastapi import FastAPI, UploadFile, File, BackgroundTasks, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from typing import List
+from pydantic import BaseModel, field_validator
+from typing import List, Optional
 import shutil
 import os
+import uuid
+from datetime import datetime
 
 from extractor import analizar_dj
 from validador import procesar_y_validar_datos
 
-app = FastAPI()
+app = FastAPI(title="Motor de Validacion Notarial", version="2.0.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -20,28 +23,160 @@ app.add_middleware(
 TEMP_DIR = "temp_uploads"
 os.makedirs(TEMP_DIR, exist_ok=True)
 
-@app.post("/api/procesar-batch")
-async def procesar_batch(archivos: List[UploadFile] = File(...)):
+
+# ==========================================
+# MODELOS PYDANTIC
+# ==========================================
+
+class ProcesarBatchResponse(BaseModel):
+    status: str
+    total_procesados: int
+    data: List[dict]
+    mensaje: Optional[str] = None
+
+
+class ActoDetalle(BaseModel):
+    codigo: str
+    descripcion: str
+    monto: float
+
+    @field_validator("monto")
+    @classmethod
+    def monto_positivo(cls, v):
+        if v < 0:
+            raise ValueError("El monto no puede ser negativo")
+        return v
+
+
+class ValidacionRequest(BaseModel):
+    archivo_origen: str
+    nro_registro: int
+    cuit_escribano: str
+    fecha_acto: str
+
+    @field_validator("nro_registro")
+    @classmethod
+    def registro_positivo(cls, v):
+        if v <= 0:
+            raise ValueError("El numero de registro debe ser positivo")
+        return v
+
+    @field_validator("fecha_acto")
+    @classmethod
+    def fecha_valida(cls, v):
+        try:
+            datetime.strptime(v, "%d/%m/%Y")
+        except ValueError:
+            raise ValueError("Formato de fecha invalido. Use DD/MM/AAAA")
+        return v
+
+
+# ==========================================
+# PROCESAMIENTO EN SEGUNDO PLANO
+# ==========================================
+
+resultados_cache = {}
+
+
+def procesar_en_background(task_id: str, rutas_archivos: List[tuple]):
+    """
+    Tarea de fondo: extrae datos de cada PDF y ejecuta el pipeline
+    de validacion completo (identidad, temporalidad, duplicidad, aranceles).
+    """
     datos_extraidos = []
-    
-    for archivo in archivos:
-        ruta_temp = os.path.join(TEMP_DIR, archivo.filename)
-        with open(ruta_temp, "wb") as buffer:
-            shutil.copyfileobj(archivo.file, buffer)
-            
-        datos = analizar_dj(ruta_temp, archivo.filename)
-        if datos:
-            datos_extraidos.append(datos)
-            
-        os.remove(ruta_temp) 
+
+    for ruta_temp, nombre_archivo in rutas_archivos:
+        try:
+            datos = analizar_dj(ruta_temp, nombre_archivo)
+            if datos:
+                datos_extraidos.append(datos)
+        except Exception as e:
+            print(f"Error procesando {nombre_archivo}: {e}")
+        finally:
+            if os.path.exists(ruta_temp):
+                os.remove(ruta_temp)
 
     if not datos_extraidos:
-        return {"status": "error", "mensaje": "No se pudo extraer texto de los PDFs."}
+        resultados_cache[task_id] = {
+            "status": "error",
+            "mensaje": "No se pudo extraer texto de los PDFs.",
+            "total_procesados": 0,
+            "data": [],
+        }
+        return
 
     resultados_validados = procesar_y_validar_datos(datos_extraidos)
 
-    return {
+    resultados_cache[task_id] = {
         "status": "success",
         "total_procesados": len(resultados_validados),
-        "data": resultados_validados
+        "data": resultados_validados,
+    }
+
+
+# ==========================================
+# ENDPOINTS
+# ==========================================
+
+@app.post("/api/procesar-batch", response_model=ProcesarBatchResponse)
+async def procesar_batch(
+    archivos: List[UploadFile] = File(...),
+    background_tasks: BackgroundTasks = BackgroundTasks(),
+):
+    """
+    Endpoint principal: recibe un lote de PDFs, los guarda temporalmente
+    y los procesa en segundo plano con el motor de validacion.
+    Retorna un task_id para consultar el estado.
+    """
+    if not archivos:
+        raise HTTPException(status_code=400, detail="No se enviaron archivos")
+
+    # Validar que sean PDFs
+    for archivo in archivos:
+        if not archivo.filename or not archivo.filename.lower().endswith(".pdf"):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Archivo invalido: '{archivo.filename}'. Solo se aceptan archivos PDF.",
+            )
+
+    task_id = str(uuid.uuid4())
+    rutas_archivos = []
+
+    for archivo in archivos:
+        ruta_temp = os.path.join(TEMP_DIR, f"{task_id}_{archivo.filename}")
+        with open(ruta_temp, "wb") as buffer:
+            shutil.copyfileobj(archivo.file, buffer)
+        rutas_archivos.append((ruta_temp, archivo.filename))
+
+    background_tasks.add_task(procesar_en_background, task_id, rutas_archivos)
+
+    # Ejecutar sincronicamente para compatibilidad con el frontend actual
+    # En produccion pura, se retornaria task_id y el frontend consultaria /api/estado/{task_id}
+    procesar_en_background(task_id, rutas_archivos)
+
+    resultado = resultados_cache.get(task_id, {})
+    return resultado
+
+
+@app.get("/api/estado/{task_id}")
+async def consultar_estado(task_id: str):
+    """
+    Consulta el estado de una tarea de procesamiento.
+    """
+    resultado = resultados_cache.get(task_id)
+    if not resultado:
+        raise HTTPException(status_code=404, detail="Tarea no encontrada")
+    return resultado
+
+
+@app.get("/api/health")
+async def health_check():
+    """
+    Endpoint de verificacion de estado del servicio.
+    """
+    return {
+        "status": "ok",
+        "servicio": "Motor de Validacion Notarial",
+        "version": "2.0.0",
+        "timestamp": datetime.now().isoformat(),
     }

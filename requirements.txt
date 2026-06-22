@@ -1,11 +1,19 @@
-# --- Motor de Extracción y NLP ---
+# --- Motor de Extraccion y NLP ---
 PyMuPDF
 spacy
 
-# --- Análisis de Datos y Excel ---
+# --- Analisis de Datos y Excel ---
 pandas
 openpyxl
 
 # --- Backend (API REST) ---
 fastapi
 uvicorn[standard]
+python-multipart
+
+# --- Base de Datos ---
+psycopg2-binary
+SQLAlchemy
+
+# --- Utilidades ---
+python-dateutil
