@@ -1,62 +1,143 @@
 import os
 import re
+import json
+import uuid
 from datetime import datetime, date
-from sqlalchemy import create_engine, text
+from difflib import SequenceMatcher
+import httpx
 from dotenv import load_dotenv
 
-
 load_dotenv()
-DB_URL = os.getenv("DATABASE_URL")
 
-if DB_URL and DB_URL.startswith("postgres://"):
-    DB_URL = DB_URL.replace("postgres://", "postgresql://", 1)
-
-engine = create_engine(DB_URL)
+NEXTJS_API_URL = os.getenv("NEXTJS_API_URL", "http://localhost:3000")
+JWT_SECRET = os.getenv("JWT_SECRET", "notaria-digital-secret-key-change-in-production")
 
 
-def obtener_datos_bd():
+def _get_headers():
+    """Genera headers con el token JWT para autenticarse contra Next.js API."""
+    import jwt
+    token = jwt.encode(
+        {"userId": "fastapi-worker", "role": "ADMIN"},
+        JWT_SECRET,
+        algorithm="HS256",
+    )
+    return {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    }
+
+
+def fetch_escribanos():
+    """Obtiene lista de escribanos desde Next.js API via Prisma."""
     try:
-        print("\n=== INFO DE CONEXION BD ===")
-        print(f"Host: {engine.url.host}")
-        print(f"Database: {engine.url.database}")
-        print("===========================\n")
+        with httpx.Client(timeout=10.0) as client:
+            resp = client.get(f"{NEXTJS_API_URL}/api/escribanos", headers=_get_headers())
+            resp.raise_for_status()
+            return resp.json()
     except Exception as e:
-        print("No se pudo parsear la URL para el log:", e)
+        print(f"Error al obtener escribanos desde Next.js API: {e}")
+        return []
 
-    query_escribanos = """
-        SELECT e.*, r.numero as registro_numero 
-        FROM "Escribano" e
-        INNER JOIN "Registro" r ON e."registroId" = r.numero
-    """
-    df_escribanos = None
-    df_aranceles = None
 
+def fetch_aranceles():
+    """Obtiene lista de aranceles desde Next.js API via Prisma."""
     try:
-        import pandas as pd
-        df_escribanos = pd.read_sql_query(query_escribanos, engine)
-        df_aranceles = pd.read_sql_query('SELECT * FROM "Arancel"', engine)
-
-        if "codigoRenta" in df_aranceles.columns and "descripcion" in df_aranceles.columns:
-            df_aranceles["codigoRenta_clean"] = df_aranceles["codigoRenta"].astype(str).str.strip().str.lower()
-            df_aranceles["descripcion_clean"] = df_aranceles["descripcion"].astype(str).str.strip().str.lower()
+        with httpx.Client(timeout=10.0) as client:
+            resp = client.get(f"{NEXTJS_API_URL}/api/aranceles", headers=_get_headers())
+            resp.raise_for_status()
+            return resp.json()
     except Exception as e:
-        print(f"Error al obtener datos de BD: {e}")
+        print(f"Error al obtener aranceles desde Next.js API: {e}")
+        return []
 
-    return df_escribanos, df_aranceles
+
+def check_duplicado(nro_registro: int, anio: int, numerodj: int, codigodj: int) -> tuple:
+    """Consulta a Next.js API si ya existen declaraciones para (registro, anio, numerodj, codigodj)."""
+    try:
+        with httpx.Client(timeout=10.0) as client:
+            resp = client.get(
+                f"{NEXTJS_API_URL}/api/verificaciones/check-duplicado",
+                params={"registro": nro_registro, "anio": anio, "numerodj": numerodj, "codigodj": codigodj},
+                headers=_get_headers(),
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            if data.get("duplicado"):
+                return True, f"Posible duplicidad: ya existe una declaracion con Registro {nro_registro}, año {anio}, DJ N° {numerodj}, Código {codigodj}."
+            return False, ""
+    except Exception as e:
+        print(f"Error al verificar duplicidad: {e}")
+        return False, ""
 
 
 def calcular_honorario(monto, arancel, cantidad_adicionales=0):
+    """Calcula honorario usando el arancel base (fallback si no hay reglas)."""
     if not arancel:
         return 0.0
-    honorario = 0.0
+    return _calcular_con_params(
+        monto,
+        arancel.get("minimo", 0),
+        arancel.get("maximo", 0),
+        arancel.get("porcentaje1", 0),
+        arancel.get("porcentaje2", 0),
+        arancel.get("porcentaje3", 0),
+        arancel.get("adicional", 0),
+        cantidad_adicionales,
+    )
 
-    maximo = float(arancel.get("maximo") or 0.0)
-    minimo = float(arancel.get("minimo") or 0.0)
-    porcentaje1 = float(arancel.get("porcentaje1") or 0.0)
-    porcentaje2 = float(arancel.get("porcentaje2") or 0.0)
-    porcentaje3 = float(arancel.get("porcentaje3") or 0.0)
-    adicional = float(arancel.get("adicional") or 0.0)
-    monto_fijo = float(arancel.get("monto") or 0.0)
+
+def seleccionar_regla(arancel, monto, cantidad_actos):
+    """Selecciona la regla aplicable segun contexto. Devuelve dict de parametros o None."""
+    reglas = arancel.get("reglas") or []
+    if not reglas:
+        return None
+
+    # 1. Exento (monto=0) -> regla EXENTO
+    if monto == 0:
+        for r in reglas:
+            if r.get("tipo") == "EXENTO":
+                return r
+
+    # 2. Combinado (mas de 1 acto en la DJ) -> regla COMBINADO
+    if cantidad_actos > 1:
+        for r in reglas:
+            if r.get("tipo") == "COMBINADO":
+                return r
+
+    # 3. Individual -> regla INDIVIDUAL
+    for r in reglas:
+        if r.get("tipo") == "INDIVIDUAL":
+            return r
+
+    return None
+
+
+def calcular_honorario_con_regla(monto, arancel, cantidad_actos, cantidad_adicionales=0):
+    """Calcula honorario seleccionando la regla aplicable."""
+    regla = seleccionar_regla(arancel, monto, cantidad_actos)
+    if regla:
+        tc = regla.get("tipoCalculo", "NORMAL")
+        if tc == "PORCENTAJE_SOBRE_TOTAL":
+            return 0.0  # Se calcula en segunda pasada
+        return _calcular_con_params(
+            monto,
+            regla.get("minimo", 0),
+            regla.get("maximo", 0),
+            regla.get("porcentaje1", 0),
+            regla.get("porcentaje2", 0),
+            regla.get("porcentaje3", 0),
+            regla.get("adicional", 0),
+            cantidad_adicionales,
+        )
+    tc = arancel.get("tipoCalculo", "NORMAL")
+    if tc == "PORCENTAJE_SOBRE_TOTAL":
+        return 0.0  # Se calcula en segunda pasada
+    return calcular_honorario(monto, arancel, cantidad_adicionales)
+
+
+def _calcular_con_params(monto, minimo, maximo, porcentaje1, porcentaje2, porcentaje3, adicional, cantidad_adicionales=0):
+    """Logica base de calculo de honorario con parametros individuales."""
+    honorario = 0.0
 
     if maximo > 0 and monto > maximo:
         base_fija = (maximo * (porcentaje1 / 100.0)) if porcentaje1 > 0 else minimo
@@ -70,8 +151,7 @@ def calcular_honorario(monto, arancel, cantidad_adicionales=0):
         honorario = minimo
 
     if cantidad_adicionales > 0:
-        extra_por_adicional = adicional * cantidad_adicionales
-        honorario += monto_fijo + extra_por_adicional
+        honorario += adicional * cantidad_adicionales
 
     if porcentaje3 > 0:
         honorario += (porcentaje3 / 100.0) * honorario
@@ -79,18 +159,12 @@ def calcular_honorario(monto, arancel, cantidad_adicionales=0):
     return honorario
 
 
-def fuzzy_match_arancel(descripcion, df_aranceles, umbral=0.65):
-    """
-    Fuzzy Matching: busca el arancel que mejor coincida con la descripcion
-    usando similitud de cadenas.
-    """
-    from difflib import SequenceMatcher
-
+def fuzzy_match_arancel(descripcion, aranceles, umbral=0.65):
     desc_lower = descripcion.lower().strip()
     mejor_match = None
     mejor_score = 0.0
 
-    for _, arancel in df_aranceles.iterrows():
+    for arancel in aranceles:
         codigo = str(arancel.get("codigoRenta", "")).lower().strip()
         desc_bd = str(arancel.get("descripcion", "")).lower().strip()
 
@@ -109,34 +183,28 @@ def fuzzy_match_arancel(descripcion, df_aranceles, umbral=0.65):
     return None, mejor_score
 
 
-def validar_identidad(row, df_padron):
+def validar_identidad(row, escribanos):
     reg_dj = str(row["nro_registro"]).strip()
     cuit_dj = str(row["cuit_escribano"]).strip()
     partes = cuit_dj.split("-")
     dni_extraido = partes[1].strip() if len(partes) == 3 else re.sub(r"\D", "", cuit_dj)[2:-1]
     dni_limpio = dni_extraido.lstrip("0")
 
-    df_padron["registro_numero_str"] = df_padron["registro_numero"].astype(str).str.strip()
+    esc_reg = [e for e in escribanos if str(e.get("registro", {}).get("numero", "")).strip() == reg_dj]
 
-    esc_reg = df_padron[df_padron["registro_numero_str"] == reg_dj]
-
-    if esc_reg.empty:
+    if not esc_reg:
         return True, f"El Registro N° {reg_dj} declarado en el documento no existe en la Base de Datos."
 
-    match = esc_reg[esc_reg["dni"] == dni_limpio]
-    if not match.empty:
-        return False, match.iloc[0]["nombre"]
+    match = [e for e in esc_reg if str(e.get("dni", "")).strip() == dni_limpio]
+    if match:
+        return False, match[0]["nombre"]
 
-    dnis_autorizados = ", ".join(esc_reg["dni"].tolist())
+    dnis_autorizados = ", ".join([e.get("dni", "") for e in esc_reg])
     msg = f"Identidad no autorizada: El DNI ({dni_limpio}) extraído del PDF no coincide con los Escribanos autorizados para el Registro {reg_dj} (DNI Esperados: {dnis_autorizados})."
     return True, msg
 
 
-def validar_temporalidad(row, df_padron):
-    """
-    Validacion Temporal: rechazar fechas futuras o anteriores a la habilitacion.
-    Detectar morosidad.
-    """
+def validar_temporalidad(row, escribanos):
     motivos = []
     fecha_acto_str = row.get("fecha_acto", "")
 
@@ -150,21 +218,22 @@ def validar_temporalidad(row, df_padron):
     if fecha_acto > hoy:
         motivos.append(f"Fecha futura detectada: {fecha_acto_str}. La fecha del acto no puede ser posterior a la fecha actual.")
 
-    # Verificar fecha de habilitacion del escribano
     cuit_dj = str(row.get("cuit_escribano", "")).strip()
     if cuit_dj and cuit_dj != "No encontrado":
         partes = cuit_dj.split("-")
         dni_extraido = partes[1].strip() if len(partes) == 3 else re.sub(r"\D", "", cuit_dj)[2:-1]
         dni_limpio = dni_extraido.lstrip("0")
 
-        df_padron["dni_str"] = df_padron["dni"].astype(str).str.strip()
-        esc_match = df_padron[df_padron["dni_str"] == dni_limpio]
+        esc_match = [e for e in escribanos if str(e.get("dni", "")).strip() == dni_limpio]
 
-        if not esc_match.empty:
-            fecha_hab_raw = esc_match.iloc[0].get("fechaHabilitacion")
+        if esc_match:
+            fecha_hab_raw = esc_match[0].get("fechaHabilitacion")
             if fecha_hab_raw:
                 try:
-                    fecha_hab = fecha_hab_raw.date() if hasattr(fecha_hab_raw, "date") else datetime.strptime(str(fecha_hab_raw), "%Y-%m-%d").date()
+                    if isinstance(fecha_hab_raw, str):
+                        fecha_hab = datetime.strptime(fecha_hab_raw[:10], "%Y-%m-%d").date()
+                    else:
+                        fecha_hab = datetime.strptime(str(fecha_hab_raw)[:10], "%Y-%m-%d").date()
                     if fecha_acto < fecha_hab:
                         motivos.append(
                             f"El acto ({fecha_acto_str}) es anterior a la fecha de habilitacion del escribano ({fecha_hab.strftime('%d/%m/%Y')})."
@@ -175,40 +244,8 @@ def validar_temporalidad(row, df_padron):
     return motivos
 
 
-def validar_duplicidad(row):
-    """
-    Duplicidad: verificar si (Registro + Año) ya existe en DeclaracionJurada.
-    """
-    nro_registro = str(row.get("nro_registro", "")).strip()
-    fecha_acto_str = row.get("fecha_acto", "")
-
-    try:
-        anio_acto = int(fecha_acto_str.split("/")[-1]) if fecha_acto_str and "/" in fecha_acto_str else None
-    except (ValueError, IndexError):
-        return False, ""
-
-    if not nro_registro or not anio_acto:
-        return False, ""
-
-    try:
-        with engine.connect() as conn:
-            result = conn.execute(
-                text(
-                    'SELECT COUNT(*) FROM "DeclaracionJurada" WHERE "registroId" = :reg AND "anio" = :anio'
-                ),
-                {"reg": nro_registro, "anio": anio_acto},
-            )
-            count = result.scalar()
-            if count > 0:
-                return True, f"Posible duplicidad: ya existen {count} declaracion(es) para el Registro {nro_registro} en el año {anio_acto}."
-    except Exception as e:
-        print(f"Error al verificar duplicidad: {e}")
-
-    return False, ""
-
-
-def validar_aranceles_con_fuzzy(row, df_ara):
-    if df_ara is None or df_ara.empty:
+def validar_aranceles_con_fuzzy(row, aranceles):
+    if not aranceles:
         return False, 0.0, "", "VERDE", []
 
     actos = row.get("actos_resumen", [])
@@ -226,30 +263,85 @@ def validar_aranceles_con_fuzzy(row, df_ara):
     total_calculado = 0.0
     detalles_match = []
     detalles_arancel = []
+    hay_sin_match = False
+    sin_match_descripciones = []
+    cantidad_actos = len(actos)
 
-    for acto in actos:
+    # ── Primera pasada: actos normales ──
+    subtotal_normal = 0.0
+    indices_porcentaje = []
+
+    for idx, acto in enumerate(actos):
         codigo = acto.get("codigo", "")
         descripcion = acto.get("descripcion", "")
         monto_acto = float(acto.get("monto", 0))
 
-        arancel_bd, score = fuzzy_match_arancel(descripcion, df_ara)
+        arancel_bd, score = fuzzy_match_arancel(descripcion, aranceles)
 
         if arancel_bd is not None:
-            arancel_dict = arancel_bd.to_dict()
-            honorario = calcular_honorario(monto_acto, arancel_dict)
-            total_calculado += honorario
-            detalles_match.append(f"{codigo}: {descripcion} -> ${honorario:,.2f} (confianza: {score:.0%})")
+            regla = seleccionar_regla(arancel_bd, monto_acto, cantidad_actos)
+            params = regla or arancel_bd
+            tc = params.get("tipoCalculo", "NORMAL")
+
+            if tc == "PORCENTAJE_SOBRE_TOTAL":
+                indices_porcentaje.append(idx)
+                detalles_arancel.append({
+                    "codigo": codigo,
+                    "descripcion": descripcion,
+                    "monto": monto_acto,
+                    "arancelCalculado": 0.0,
+                    "arancelId": arancel_bd.get("id"),
+                    "arancelCodigo": arancel_bd.get("codigoRenta"),
+                    "score": score,
+                    "tipoCalculo": "PORCENTAJE_SOBRE_TOTAL",
+                })
+            else:
+                honorario = calcular_honorario_con_regla(monto_acto, arancel_bd, cantidad_actos)
+                subtotal_normal += honorario
+                detalles_match.append(f"{codigo}: {descripcion} -> ${honorario:,.2f} (confianza: {score:.0%})")
+                detalles_arancel.append({
+                    "codigo": codigo,
+                    "descripcion": descripcion,
+                    "monto": monto_acto,
+                    "arancelCalculado": honorario,
+                    "arancelId": arancel_bd.get("id"),
+                    "arancelCodigo": arancel_bd.get("codigoRenta"),
+                    "score": score,
+                })
+        else:
+            hay_sin_match = True
+            sin_match_descripciones.append(f"{codigo}: {descripcion}")
+            detalles_match.append(f"{codigo}: {descripcion} -> SIN MATCH (monto: ${monto_acto:,.2f})")
             detalles_arancel.append({
                 "codigo": codigo,
                 "descripcion": descripcion,
                 "monto": monto_acto,
-                "arancelCalculado": honorario,
-                "arancelId": arancel_dict.get("id"),
-                "arancelCodigo": arancel_dict.get("codigoRenta"),
-                "score": score,
+                "arancelCalculado": 0.0,
+                "arancelId": None,
+                "arancelCodigo": None,
+                "score": 0.0,
             })
-        else:
-            detalles_match.append(f"{codigo}: {descripcion} -> SIN MATCH (monto: ${monto_acto:,.2f})")
+
+    # ── Segunda pasada: actos PORCENTAJE_SOBRE_TOTAL ──
+    for idx in indices_porcentaje:
+        detalle = detalles_arancel[idx]
+        acto = actos[idx]
+        codigo = acto.get("codigo", "")
+        descripcion = acto.get("descripcion", "")
+        monto_acto = float(acto.get("monto", 0))
+        arancel_bd, score = fuzzy_match_arancel(descripcion, aranceles)
+
+        if arancel_bd is not None:
+            regla = seleccionar_regla(arancel_bd, monto_acto, cantidad_actos)
+            params = regla or arancel_bd
+            porcentaje3 = params.get("porcentaje3", 0)
+            honorario = subtotal_normal * (porcentaje3 / 100.0) if porcentaje3 > 0 else 0.0
+            detalle["arancelCalculado"] = honorario
+            detalles_match.append(f"{codigo}: {descripcion} -> ${honorario:,.2f} ({porcentaje3}% sobre ${subtotal_normal:,.2f})")
+
+    total_calculado = subtotal_normal + sum(
+        d["arancelCalculado"] for d in detalles_arancel if d.get("tipoCalculo") == "PORCENTAJE_SOBRE_TOTAL"
+    )
 
     arancel_pagado = float(row.get("arancel_tip", 0.0))
     diferencia = arancel_pagado - total_calculado
@@ -257,24 +349,56 @@ def validar_aranceles_con_fuzzy(row, df_ara):
     nivel_riesgo = "VERDE"
     msg_ara = ""
 
+    # ── Arancel sin match en BD → ROJO inmediato ──
+    if hay_sin_match:
+        nivel_riesgo = "ROJO"
+        msg_ara = f"Arancel(es) no cargado(s) en la Base de Datos: {'; '.join(sin_match_descripciones)}."
+        hay_error = True
+        return hay_error, total_calculado, msg_ara, nivel_riesgo, detalles_arancel
+
     if diferencia > 0 and total_calculado > 0:
         explicacion_adicionales = False
         cantidad_adicionales = 0
+        idx_arancel_con_adicional = -1
 
-        for detalle in detalles_arancel:
+        for i, detalle in enumerate(detalles_arancel):
             arancel_id = detalle.get("arancelId")
             if arancel_id:
-                arancel_match = df_ara[df_ara["id"] == arancel_id]
-                if not arancel_match.empty:
-                    adicional = float(arancel_match.iloc[0].get("adicional") or 0.0)
+                arancel_match = [a for a in aranceles if a.get("id") == arancel_id]
+                if arancel_match:
+                    a = arancel_match[0]
+                    monto_acto = detalle.get("monto", 0)
+                    regla = seleccionar_regla(a, monto_acto, cantidad_actos)
+                    adicional = float(regla.get("adicional") or 0.0) if regla else float(a.get("adicional") or 0.0)
                     if adicional > 0 and diferencia % adicional == 0:
                         cantidad_adicionales = int(diferencia / adicional)
                         explicacion_adicionales = True
+                        idx_arancel_con_adicional = i
                         break
 
         if explicacion_adicionales:
-            nivel_riesgo = "VERDE"
-            msg_ara = f"Diferencia explicada por {cantidad_adicionales} adicionales: Declarado ${arancel_pagado:,.2f}, base ${total_calculado:,.2f}, adicionales ${diferencia:,.2f}"
+            # Recalcular el total incluyendo los adicionales del acto correspondiente
+            detalle = detalles_arancel[idx_arancel_con_adicional]
+            arancel_match = [a for a in aranceles if a.get("id") == detalle["arancelId"]][0]
+            monto_acto = detalle["monto"]
+            honorario_base_acto = detalle["arancelCalculado"]
+            honorario_con_adicionales = calcular_honorario_con_regla(monto_acto, arancel_match, cantidad_actos, cantidad_adicionales)
+            incremento = honorario_con_adicionales - honorario_base_acto
+            total_con_adicionales = total_calculado + incremento
+
+            if total_con_adicionales == arancel_pagado:
+                detalle["arancelCalculado"] = honorario_con_adicionales
+                total_calculado = total_con_adicionales
+                nivel_riesgo = "VERDE"
+                msg_ara = f"Coincidencia exacta con {cantidad_adicionales} adicionales: Declarado ${arancel_pagado:,.2f} = Calculado ${total_calculado:,.2f}"
+            elif total_con_adicionales > arancel_pagado:
+                nivel_riesgo = "AMARILLO"
+                msg_ara = f"Adicionales exceden el declarado: base ${total_calculado:,.2f}, con {cantidad_adicionales} adicionales seria ${total_con_adicionales:,.2f}. Se mantiene honorario base. Detalles: {'; '.join(detalles_match)}"
+            else:
+                detalle["arancelCalculado"] = honorario_con_adicionales
+                total_calculado = total_con_adicionales
+                nivel_riesgo = "AMARILLO"
+                msg_ara = f"Parcialmente explicado por {cantidad_adicionales} adicionales: Declarado ${arancel_pagado:,.2f}, Calculado ${total_calculado:,.2f}. Diferencia remanente: ${arancel_pagado - total_calculado:,.2f}. Detalles: {'; '.join(detalles_match)}"
         else:
             porcentaje_diff = (diferencia / total_calculado) * 100
             if porcentaje_diff > 5:
@@ -298,9 +422,12 @@ def validar_aranceles_con_fuzzy(row, df_ara):
         for detalle in detalles_arancel:
             arancel_id = detalle.get("arancelId")
             if arancel_id:
-                arancel_match = df_ara[df_ara["id"] == arancel_id]
-                if not arancel_match.empty:
-                    adicional = float(arancel_match.iloc[0].get("adicional") or 0.0)
+                arancel_match = [a for a in aranceles if a.get("id") == arancel_id]
+                if arancel_match:
+                    a = arancel_match[0]
+                    monto_acto = detalle.get("monto", 0)
+                    regla = seleccionar_regla(a, monto_acto, cantidad_actos)
+                    adicional = float(regla.get("adicional") or 0.0) if regla else float(a.get("adicional") or 0.0)
                     if adicional > 0 and diferencia % adicional == 0:
                         ya_explicado = True
                     break
@@ -312,67 +439,31 @@ def validar_aranceles_con_fuzzy(row, df_ara):
     return hay_error, total_calculado, msg_ara, nivel_riesgo, detalles_arancel
 
 
-def persistir_en_bd(resultado):
-    import uuid
-    import json
-    try:
-        nuevo_id = f"cuid-{uuid.uuid4().hex[:16]}"
-        detalles_json = json.dumps(resultado.get("detalles_arancel", [])) if resultado.get("detalles_arancel") else None
-        with engine.connect() as conn:
-            conn.execute(
-                text(
-                    """
-                    INSERT INTO "DeclaracionVerificar" (
-                        "id", "archivoOrigen", "nro_registro", "cuit_escribano", "nombre_oficial",
-                        "fecha_acto", "arancel_tip", "arancel_calculado", "total_general",
-                        "prioridad", "nivelRiesgo", "motivos_riesgo", "estado", "detalles_arancel"
-                    ) VALUES (
-                        :id, :archivo, :registro, :cuit, :nombre, :fecha, :tip, :calculado,
-                        :total, :prioridad, :nivel, :motivos, :estado, :detalles
-                    )
-                    """
-                ),
-                {
-                    "id": nuevo_id,
-                    "archivo": resultado.get("archivo_origen", ""),
-                    "registro": int(resultado.get("nro_registro", 0)),
-                    "cuit": resultado.get("cuit_escribano", ""),
-                    "nombre": resultado.get("nombre_oficial", "Desconocido"),
-                    "fecha": resultado.get("fecha_acto", ""),
-                    "tip": float(resultado.get("arancel_tip", 0.0)),
-                    "calculado": float(resultado.get("arancel_calculado", 0.0)),
-                    "total": float(resultado.get("total_general", 0.0)),
-                    "prioridad": resultado.get("prioridad", "BAJA"),
-                    "nivel": resultado.get("nivelRiesgo", "VERDE"),
-                    "motivos": resultado.get("motivos_riesgo", ""),
-                    "estado": resultado.get("estado", "PENDIENTE_REVISION"),
-                    "detalles": detalles_json,
-                },
-            )
-            conn.commit()
-            return True
-    except Exception as e:
-        print(f"Error al persistir en BD: {e}")
-        return False
-
-
 def procesar_y_validar_datos(lista_datos_extraidos):
-    import pandas as pd
-
-    df_dj = pd.DataFrame(lista_datos_extraidos)
-    df_esc, df_ara = obtener_datos_bd()
+    print("Obteniendo datos de referencia desde Next.js API via Prisma...")
+    escribanos = fetch_escribanos()
+    aranceles = fetch_aranceles()
+    print(f"Datos obtenidos: {len(escribanos)} escribanos, {len(aranceles)} aranceles")
 
     resultados = []
-    for _, row in df_dj.iterrows():
-        dict_row = row.to_dict()
+    for row in lista_datos_extraidos:
+        err_id, msg_id = validar_identidad(row, escribanos)
+        motivos_temp = validar_temporalidad(row, escribanos)
 
-        err_id, msg_id = validar_identidad(dict_row, df_esc)
+        nro_registro = int(row.get("nro_registro", 0))
+        fecha_acto_str = row.get("fecha_acto", "")
+        try:
+            anio_acto = int(fecha_acto_str.split("/")[-1]) if fecha_acto_str and "/" in fecha_acto_str else None
+        except (ValueError, IndexError):
+            anio_acto = None
 
-        motivos_temp = validar_temporalidad(dict_row, df_esc)
+        err_dup, msg_dup = (False, "")
+        numerodj = row.get("nro_escritura")
+        codigodj = row.get("codigo_dj")
+        if nro_registro and anio_acto and numerodj and codigodj:
+            err_dup, msg_dup = check_duplicado(nro_registro, anio_acto, numerodj, codigodj)
 
-        err_dup, msg_dup = validar_duplicidad(dict_row)
-
-        err_ara, calc_ara, msg_ara, nivel_riesgo, detalles_arancel = validar_aranceles_con_fuzzy(dict_row, df_ara)
+        err_ara, calc_ara, msg_ara, nivel_riesgo, detalles_arancel = validar_aranceles_con_fuzzy(row, aranceles)
 
         motivos = []
         if err_id:
@@ -389,18 +480,18 @@ def procesar_y_validar_datos(lista_datos_extraidos):
         prioridad = "ALTA" if hay_errores else "BAJA"
         estado = "PENDIENTE_REVISION" if hay_errores else "APROBADA_AUTO"
 
-        dict_row["prioridad"] = prioridad
-        dict_row["nivelRiesgo"] = nivel_riesgo
-        dict_row["motivos_riesgo"] = " | ".join(motivos) if motivos else "Validacion Exitosa"
-        dict_row["nombre_oficial"] = msg_id if not err_id else "Desconocido"
-        dict_row["arancel_calculado"] = calc_ara
-        dict_row["estado"] = estado
-        dict_row["detalles_arancel"] = detalles_arancel
-        dict_row["fecha_vto"] = dict_row.get("fecha_vto", "No encontrado")
-        dict_row["tipo_pago"] = dict_row.get("tipo_pago", "Banco")
-        dict_row["anio"] = dict_row.get("anio", 2026)
+        row["prioridad"] = prioridad
+        row["nivelRiesgo"] = nivel_riesgo
+        row["motivos_riesgo"] = " | ".join(motivos) if motivos else "Validacion Exitosa"
+        row["nombre_oficial"] = msg_id if not err_id else "Desconocido"
+        row["arancel_calculado"] = calc_ara
+        row["estado"] = estado
+        row["detalles_arancel"] = detalles_arancel
+        row["fecha_vto"] = row.get("fecha_vto", "No encontrado")
+        row["tipo_pago"] = row.get("tipo_pago", "Banco")
+        row["anio"] = row.get("anio", 2026)
 
-        resultados.append(dict_row)
+        resultados.append(row)
 
     print("Resultados de Validacion calculados exitosamente.")
     return resultados

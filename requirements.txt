@@ -2,18 +2,17 @@
 PyMuPDF
 spacy
 
-# --- Analisis de Datos y Excel ---
-pandas
-openpyxl
-
 # --- Backend (API REST) ---
 fastapi
 uvicorn[standard]
 python-multipart
 
-# --- Base de Datos ---
-psycopg2-binary
-SQLAlchemy
+# --- Comunicacion con Next.js API ---
+httpx
+
+# --- Autenticacion JWT ---
+PyJWT
 
 # --- Utilidades ---
 python-dateutil
+python-dotenv
