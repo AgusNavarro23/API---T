@@ -8,6 +8,11 @@ try:
 except Exception:
     nlp = None
 
+try:
+    from pln_processor import procesar_observaciones
+except ImportError:
+    procesar_observaciones = None
+
 
 # ─────────────────────────────────────────────
 # FUNCIONES ESPACIALES (Bounding Boxes)
@@ -40,8 +45,11 @@ def _find_label(lines, texto_buscar):
     return matches[0]
 
 
-def value_below(lines, label, max_y_dist=40):
-    """Busca label y devuelve la linea inmediatamente debajo, dentro del mismo ancho horizontal."""
+def value_below(lines, label, max_y_dist=40, x_margin_extra=0):
+    """Busca label y devuelve la linea inmediatamente debajo, dentro del mismo ancho horizontal.
+
+    x_margin_extra: margen horizontal adicional (px) para campos anchos como Observaciones.
+    """
     label_line = _find_label(lines, label)
     if not label_line:
         return None
@@ -58,8 +66,7 @@ def value_below(lines, label, max_y_dist=40):
             continue
         line_cx = (line["x0"] + line["x1"]) / 2
         x_dist = abs(line_cx - lbl_cx)
-        # El centro del candidato debe estar dentro del ancho del label + un margen
-        if x_dist < lbl_w / 2 + 30:
+        if x_dist < lbl_w / 2 + 30 + x_margin_extra:
             candidates.append((dy, x_dist, line))
 
     if not candidates:
@@ -68,7 +75,7 @@ def value_below(lines, label, max_y_dist=40):
     return candidates[0][2]
 
 
-def value_below_concat(lines, label, max_y_dist=40):
+def value_below_concat(lines, label, max_y_dist=40, x_margin_extra=0):
     """Como value_below pero concatena todos los textos en la misma fila Y."""
     label_line = _find_label(lines, label)
     if not label_line:
@@ -86,7 +93,7 @@ def value_below_concat(lines, label, max_y_dist=40):
             continue
         line_cx = (line["x0"] + line["x1"]) / 2
         x_dist = abs(line_cx - lbl_cx)
-        if x_dist < lbl_w / 2 + 30:
+        if x_dist < lbl_w / 2 + 30 + x_margin_extra:
             candidates.append((dy, line["y0"], line["x0"], line["texto"]))
 
     if not candidates:
@@ -228,15 +235,26 @@ def extraer_con_regex(texto, nombre_archivo):
     match_total = re.search(r"Total General a Depositar\s*([\d\.,]+)", texto)
     datos["total_general"] = float(match_total.group(1).replace(",", "")) if match_total else 0.0
 
-    if nlp:
+    # Observaciones via regex en texto plano
+    # Se detiene en: doble salto de linea, "LA" (siguiente seccion), "LEY N" (tabla),
+    # "Liquidaci" (siguiente seccion), o fin de texto
+    match_obs = re.search(
+        r"Observaciones\s+([\s\S]*?)(?=\n\s*\n|\n\s*LA\b|\n\s*LEY\s+N|\n\s*Liquidaci|\Z)",
+        texto,
+    )
+    datos["observaciones"] = limpiar_observaciones(match_obs.group(1)) if match_obs else ""
+
+    if procesar_observaciones:
+        datos["observaciones_pln"] = procesar_observaciones(datos.get("observaciones", ""))
+    elif nlp:
         doc_nlp = nlp(texto[:5000])
         observaciones = []
         for ent in doc_nlp.ents:
             if ent.label_ in ("ORG", "LOC", "PRODUCT"):
                 observaciones.append(f"{ent.text} ({ent.label_})")
-        datos["observaciones_nlp"] = " | ".join(observaciones) if observaciones else ""
+        datos["observacionNLP"] = " | ".join(observaciones) if observaciones else ""
     else:
-        datos["observaciones_nlp"] = ""
+        datos["observacionNLP"] = ""
 
     return datos
 
@@ -335,8 +353,31 @@ def extraer_espacial(ruta_pdf, nombre_archivo):
     else:
         datos["arancel_tip"] = 0.0
 
+    # Observaciones → texto debajo de la etiqueta (puede ser multilinea)
+    # Usa x_margin_extra=200 porque el campo Observaciones es de ancho completo
+    # y el texto real esta muy a la izquierda del label (x~23 vs label center x~264)
+    obs_line = value_below(lines, "Observaciones", max_y_dist=50, x_margin_extra=200)
+    obs_raw = _n(obs_line) or ""
+
+    # Post-procesar: si el texto capturado es la fila "LEY N°..." (tabla debajo de
+    # Observaciones) o "0" / "0.00", tratar como vacio
+    if re.match(r'^LEY\s+N', obs_raw, re.IGNORECASE) or obs_raw in ("0", "0.00"):
+        obs_raw = ""
+    datos["observaciones"] = obs_raw
+
     # ── Actos, Rubros, Total → se extraen con regex sobre texto legacy ──
     texto_legacy = extraer_texto_pdf_legacy(ruta_pdf)
+
+    # Fallback regex para Observaciones si el metodo espacial no encontro texto real
+    if not datos["observaciones"]:
+        match_obs = re.search(
+            r"Observaciones\s+([\s\S]*?)(?=\n\s*\n|\n\s*LA\b|\n\s*LEY\s+N|\n\s*Liquidaci|\Z)",
+            texto_legacy,
+        )
+        obs_regex = limpiar_observaciones(match_obs.group(1)) if match_obs else ""
+        # Usar regex solo si obtuvo texto real (no "0", "Plan Pago" solitario, etc.)
+        if obs_regex and obs_regex not in ("0", "0.00") and obs_regex.lower() != "plan pago":
+            datos["observaciones"] = obs_regex
 
     # Actos
     resumen_actos = []
@@ -375,16 +416,18 @@ def extraer_espacial(ruta_pdf, nombre_archivo):
     match_total = re.search(r"Total General a Depositar\s*([\d\.,]+)", texto_legacy)
     datos["total_general"] = float(match_total.group(1).replace(",", "")) if match_total else 0.0
 
-    # Observaciones NLP
-    if nlp:
+    # Observaciones PLN
+    if procesar_observaciones:
+        datos["observaciones_pln"] = procesar_observaciones(datos.get("observaciones", ""))
+    elif nlp:
         doc_nlp = nlp(texto_legacy[:5000])
         observaciones = []
         for ent in doc_nlp.ents:
             if ent.label_ in ("ORG", "LOC", "PRODUCT"):
                 observaciones.append(f"{ent.text} ({ent.label_})")
-        datos["observaciones_nlp"] = " | ".join(observaciones) if observaciones else ""
+        datos["observacionNLP"] = " | ".join(observaciones) if observaciones else ""
     else:
-        datos["observaciones_nlp"] = ""
+        datos["observacionNLP"] = ""
 
     return datos
 
@@ -405,6 +448,19 @@ def analizar_dj(ruta_pdf, nombre_archivo):
 # ─────────────────────────────────────────────
 # FUNCIONES AUXILIARES (usadas por validador.py)
 # ─────────────────────────────────────────────
+
+def limpiar_observaciones(texto):
+    """Limpia el texto extraido del campo Observaciones."""
+    if not texto:
+        return ""
+    # Eliminar lineas de tabla "LEY N°... % EXENTO ..." al final
+    texto = re.sub(r'\s*LEY\s+N°?\s*\d*\s*%\s*EXENTO\s*\d*\s*$', '', texto, flags=re.IGNORECASE)
+    # Eliminar lineas de tabla "LEY N°... % ..." al final (variante sin EXENTO)
+    texto = re.sub(r'\s*LEY\s+N°?\s*[\d\s]*%\s*[\d\s]*$', '', texto, flags=re.IGNORECASE)
+    # Eliminar espacios/tabs multiples pero mantener saltos de linea significativos
+    texto = re.sub(r'[ \t]+', ' ', texto)
+    return texto.strip()
+
 
 def fuzzy_match(descripcion, catalogo_aranceles, umbral=0.65):
     desc_lower = descripcion.lower().strip()

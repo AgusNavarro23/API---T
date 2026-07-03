@@ -1,6 +1,7 @@
 # --- Motor de Extraccion y NLP ---
 PyMuPDF
 spacy
+thefuzz[speedup]
 
 # --- Backend (API REST) ---
 fastapi
@@ -9,6 +10,9 @@ python-multipart
 
 # --- Comunicacion con Next.js API ---
 httpx
+
+# --- Web Scraping ---
+beautifulsoup4
 
 # --- Autenticacion JWT ---
 PyJWT

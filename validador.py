@@ -139,7 +139,7 @@ def _calcular_con_params(monto, minimo, maximo, porcentaje1, porcentaje2, porcen
     """Logica base de calculo de honorario con parametros individuales."""
     honorario = 0.0
 
-    if maximo > 0 and monto > maximo:
+    if maximo > 0 and monto > maximo and porcentaje2 > 0:
         base_fija = (maximo * (porcentaje1 / 100.0)) if porcentaje1 > 0 else minimo
         excedente = monto - maximo
         calculo_excedente = (excedente * (porcentaje2 / 100.0)) if porcentaje2 > 0 else 0.0
@@ -156,7 +156,7 @@ def _calcular_con_params(monto, minimo, maximo, porcentaje1, porcentaje2, porcen
     if porcentaje3 > 0:
         honorario += (porcentaje3 / 100.0) * honorario
 
-    return honorario
+    return round(honorario, 2)
 
 
 def fuzzy_match_arancel(descripcion, aranceles, umbral=0.65):
@@ -248,6 +248,21 @@ def validar_aranceles_con_fuzzy(row, aranceles):
     if not aranceles:
         return False, 0.0, "", "VERDE", []
 
+    # ── Enriquecer con datos PLN si disponibles ──
+    obs_pln = row.get("observaciones_pln", {})
+    if obs_pln:
+        intencion = obs_pln.get("intencion_juridica", {})
+        if intencion.get("es_exencion_fiscal"):
+            row["_pln_exencion_fiscal"] = True
+            row["_pln_intencion"] = intencion.get("intencion_detectada")
+        montos_moneda = obs_pln.get("montos_moneda_extranjera", [])
+        if montos_moneda:
+            row["_pln_montos_moneda_extranjera"] = montos_moneda
+            row["_pln_total_en_pesos_moneda"] = obs_pln.get("total_en_pesos_moneda_extranjera", 0)
+        multiplicadores = obs_pln.get("multiplicadores", {})
+        if multiplicadores.get("cantidad_extraida", 0) > 0:
+            row["_pln_cantidad_adicionales"] = multiplicadores["cantidad_extraida"]
+
     actos = row.get("actos_resumen", [])
     if not actos:
         actos_str = row.get("actos_resumen_str", "")
@@ -277,6 +292,18 @@ def validar_aranceles_con_fuzzy(row, aranceles):
         monto_acto = float(acto.get("monto", 0))
 
         arancel_bd, score = fuzzy_match_arancel(descripcion, aranceles)
+
+        # ── Intentar mejorar match con información PLN ──
+        if arancel_bd is None and obs_pln:
+            intencion = obs_pln.get("intencion_juridica", {})
+            intencion_cat = intencion.get("intencion_detectada")
+            if intencion_cat:
+                for a in aranceles:
+                    desc_bd = str(a.get("descripcion", "")).lower()
+                    if intencion_cat.lower().replace("_", " ") in desc_bd:
+                        arancel_bd = a
+                        score = 0.75
+                        break
 
         if arancel_bd is not None:
             regla = seleccionar_regla(arancel_bd, monto_acto, cantidad_actos)
@@ -346,6 +373,10 @@ def validar_aranceles_con_fuzzy(row, aranceles):
     arancel_pagado = float(row.get("arancel_tip", 0.0))
     diferencia = arancel_pagado - total_calculado
 
+    # Tolerancia de redondeo: diferencia <= 0.1 se considera cero
+    if abs(diferencia) <= 0.1:
+        diferencia = 0.0
+
     nivel_riesgo = "VERDE"
     msg_ara = ""
 
@@ -361,20 +392,39 @@ def validar_aranceles_con_fuzzy(row, aranceles):
         cantidad_adicionales = 0
         idx_arancel_con_adicional = -1
 
-        for i, detalle in enumerate(detalles_arancel):
-            arancel_id = detalle.get("arancelId")
-            if arancel_id:
-                arancel_match = [a for a in aranceles if a.get("id") == arancel_id]
-                if arancel_match:
-                    a = arancel_match[0]
-                    monto_acto = detalle.get("monto", 0)
-                    regla = seleccionar_regla(a, monto_acto, cantidad_actos)
-                    adicional = float(regla.get("adicional") or 0.0) if regla else float(a.get("adicional") or 0.0)
-                    if adicional > 0 and diferencia % adicional == 0:
-                        cantidad_adicionales = int(diferencia / adicional)
-                        explicacion_adicionales = True
-                        idx_arancel_con_adicional = i
-                        break
+        # ── Usar cantidad de adicionales del PLN si está disponible ──
+        pln_cant_adic = row.get("_pln_cantidad_adicionales", 0)
+        if pln_cant_adic > 0:
+            for i, detalle in enumerate(detalles_arancel):
+                arancel_id = detalle.get("arancelId")
+                if arancel_id:
+                    arancel_match = [a for a in aranceles if a.get("id") == arancel_id]
+                    if arancel_match:
+                        a = arancel_match[0]
+                        monto_acto = detalle.get("monto", 0)
+                        regla = seleccionar_regla(a, monto_acto, cantidad_actos)
+                        adicional = float(regla.get("adicional") or 0.0) if regla else float(a.get("adicional") or 0.0)
+                        if adicional > 0:
+                            cantidad_adicionales = pln_cant_adic
+                            explicacion_adicionales = True
+                            idx_arancel_con_adicional = i
+                            break
+
+        if not explicacion_adicionales:
+            for i, detalle in enumerate(detalles_arancel):
+                arancel_id = detalle.get("arancelId")
+                if arancel_id:
+                    arancel_match = [a for a in aranceles if a.get("id") == arancel_id]
+                    if arancel_match:
+                        a = arancel_match[0]
+                        monto_acto = detalle.get("monto", 0)
+                        regla = seleccionar_regla(a, monto_acto, cantidad_actos)
+                        adicional = float(regla.get("adicional") or 0.0) if regla else float(a.get("adicional") or 0.0)
+                        if adicional > 0 and diferencia % adicional == 0:
+                            cantidad_adicionales = int(diferencia / adicional)
+                            explicacion_adicionales = True
+                            idx_arancel_con_adicional = i
+                            break
 
         if explicacion_adicionales:
             # Recalcular el total incluyendo los adicionales del acto correspondiente
