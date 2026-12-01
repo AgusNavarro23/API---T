@@ -140,6 +140,102 @@ def value_right_of(lines, label, max_x_dist=150):
 # EXTRACCION TRADICIONAL (regex)
 # ─────────────────────────────────────────────
 
+def _parse_monto_pdf(monto_str):
+    """Normaliza un monto extraido de PDF (formato AR con coma decimal o US con punto decimal) a float."""
+    if not monto_str:
+        return 0.0
+    s = str(monto_str).strip().rstrip(".,")
+    if not s:
+        return 0.0
+
+    if "," in s and "." in s:
+        # El ultimo separador indica el separador decimal (ej: 1.234,56 vs 1,234.56)
+        if s.rfind(",") > s.rfind("."):
+            s = s.replace(".", "").replace(",", ".")
+        else:
+            s = s.replace(",", "")
+    elif "," in s:
+        partes = s.split(",")
+        if len(partes) == 2 and len(partes[1]) <= 2:
+            s = s.replace(",", ".")
+        else:
+            s = s.replace(",", "")
+    elif "." in s:
+        partes = s.split(".")
+        if len(partes) > 2 or (len(partes) == 2 and len(partes[1]) == 3):
+            s = s.replace(".", "")
+
+    try:
+        return float(s)
+    except ValueError:
+        return 0.0
+
+
+def _extraer_actos_y_rubros(texto):
+    """Extrae actos_resumen, rubros A-D y total_general desde texto plano del PDF."""
+    resumen_actos = []
+    for line_text in texto.split("\n"):
+        match_inicio = re.search(r"^(\d{4})\s*-\s*(.*)", line_text.strip())
+        if not match_inicio:
+            continue
+        codigo = match_inicio.group(1)
+        resto = match_inicio.group(2)
+
+        # Preferir montos con separador decimal (132777500,0 / 440000.00 / 1893750000,)
+        montos = re.findall(r"(?:^|\s)(\d+(?:[.,]\d{3})*[.,]\d{1,2}|\d+[.,])(?=\s|$)", resto)
+        if montos:
+            monto_raw = montos[0]
+            desc_limpia = re.split(r"(?:^|\s)(?:\d+(?:[.,]\d{3})*[.,]\d{1,2}|\d+[.,])(?=\s|$)", resto)[0].strip()
+        else:
+            # Fallback para montos enteros grandes truncados sin decimales (ej: 15150000000)
+            montos_int = re.findall(r"(?:^|\s)(\d{5,})(?=\s+\d{5,}|\s*$)", resto)
+            monto_raw = montos_int[0] if montos_int else "0"
+            desc_limpia = re.split(r"(?:^|\s)\d{5,}(?=\s+\d{5,}|\s*$)", resto)[0].strip()
+
+        resumen_actos.append({
+            "codigo": codigo,
+            "descripcion": desc_limpia,
+            "monto": _parse_monto_pdf(monto_raw),
+        })
+
+    datos = {
+        "actos_resumen": resumen_actos,
+        "actos_resumen_str": " ; ".join(
+            [f"{a['codigo']}|{a['descripcion']}|{a['monto']:.2f}" for a in resumen_actos]
+        ),
+    }
+
+    matches_rubro_a = re.findall(
+        r"([\d\.,]+)[\s]*Total Rubro \"A\"|Total Rubro \"A\"[^\d]*([\d\.,]+)",
+        texto, re.IGNORECASE,
+    )
+    numeros_a = [m[0] or m[1] for m in matches_rubro_a if m[0] or m[1]]
+    datos["rubro_a"] = _parse_monto_pdf(numeros_a[-1]) if numeros_a else 0.0
+
+    match_rubro_b = re.search(r'Total Rubro "B"[^\d]*([\d\.,]+)', texto)
+    datos["rubro_b"] = _parse_monto_pdf(match_rubro_b.group(1)) if match_rubro_b else 0.0
+
+    match_rubro_c = re.search(r'Rubro "C"[^\d]*([\d\.,]+)', texto)
+    datos["rubro_c"] = _parse_monto_pdf(match_rubro_c.group(1)) if match_rubro_c else 0.0
+
+    match_rubro_d = re.search(r'Rubro "D"[^\d]*([\d\.,]+)', texto)
+    datos["rubro_d"] = _parse_monto_pdf(match_rubro_d.group(1)) if match_rubro_d else 0.0
+
+    match_total = re.search(
+        r"([\d\.,]+)[ \t]+Total General a Depositar|Total General a Depositar[ \t]+([\d\.,]+)",
+        texto,
+    )
+    if match_total:
+        datos["total_general"] = _parse_monto_pdf(match_total.group(1) or match_total.group(2))
+    else:
+        # Fallback: si el PDF no trae "Total General a Depositar", la suma A+B+C+D
+        datos["total_general"] = round(
+            datos["rubro_a"] + datos["rubro_b"] + datos["rubro_c"] + datos["rubro_d"], 2
+        )
+
+    return datos
+
+
 def extraer_texto_pdf_legacy(ruta_pdf):
     """Extraccion lineal legacy (get_text con sort)."""
     try:
@@ -158,7 +254,6 @@ def extraer_con_regex(texto, nombre_archivo):
     if not texto:
         return None
 
-    lines = texto.split("\n")
     datos = {"archivo_origen": nombre_archivo, "texto_completo": texto}
 
     match_reg = re.search(r"COLEGIO DE ESCRIBANOS DE\s+(\d+)", texto)
@@ -188,52 +283,22 @@ def extraer_con_regex(texto, nombre_archivo):
         datos["fecha_vto"] = "No encontrado"
 
     match_tip = re.search(
-        r"Hon\.? Fact\..*?Arancel TIP[\s\n]+([\d\.,]+)[\s\n]+([\d\.,]+)",
+        r"Hon\.?\s*Fact\.?.*?Arancel TIP[\s\n]+([\d\.,]+)[\s\n]+([\d\.,]+)",
         texto, re.IGNORECASE,
     )
     if match_tip:
-        datos["arancel_tip"] = float(match_tip.group(2).replace(",", ""))
+        datos["hon_fact"] = _parse_monto_pdf(match_tip.group(1))
+        datos["arancel_tip"] = _parse_monto_pdf(match_tip.group(2))
     else:
+        match_hf_fallback = re.search(r"Hon\.?\s*Fact\.?[\s\n]*([\d\.,]+)", texto, re.IGNORECASE)
+        datos["hon_fact"] = _parse_monto_pdf(match_hf_fallback.group(1)) if match_hf_fallback else 0.0
         match_tip_fallback = re.search(r"Arancel TIP[\s\n]*([\d\.,]+)", texto, re.IGNORECASE)
         datos["arancel_tip"] = (
-            float(match_tip_fallback.group(1).replace(",", ""))
+            _parse_monto_pdf(match_tip_fallback.group(1))
             if match_tip_fallback else 0.0
         )
 
-    resumen_actos = []
-    for line_text in lines:
-        match_inicio = re.search(r"^(\d{4})\s*-\s*(.*)", line_text.strip())
-        if match_inicio:
-            codigo = match_inicio.group(1)
-            resto = match_inicio.group(2)
-            montos = re.findall(r"(\d+\.\d+)", resto)
-            monto_final = montos[0] if montos else "0.00"
-            desc_limpia = re.split(r"\d+\.\d+", resto)[0].strip()
-            resumen_actos.append({"codigo": codigo, "descripcion": desc_limpia, "monto": float(monto_final)})
-
-    datos["actos_resumen"] = resumen_actos
-    datos["actos_resumen_str"] = " ; ".join(
-        [f"{a['codigo']}|{a['descripcion']}|{a['monto']:.2f}" for a in resumen_actos]
-    )
-
-    matches_rubro_a = re.findall(
-        r"([\d\.,]+)[\s]*Total Rubro \"A\"|Total Rubro \"A\"[^\d]*([\d\.,]+)",
-        texto, re.IGNORECASE,
-    )
-    numeros_a = [m[0] or m[1] for m in matches_rubro_a if m[0] or m[1]]
-    datos["rubro_a"] = float(numeros_a[-1].replace(",", "")) if numeros_a else 0.0
-
-    match_rubro_b = re.search(r'Total Rubro "B"[^\d]*([\d\.,]+)', texto)
-    datos["rubro_b"] = float(match_rubro_b.group(1).replace(",", "")) if match_rubro_b else 0.0
-
-    match_rubro_c = re.search(r'Rubro "C"[^\d]*([\d\.,]+)', texto)
-    datos["rubro_c"] = float(match_rubro_c.group(1).replace(",", "")) if match_rubro_c else 0.0
-
-    match_rubro_d = re.search(r'Rubro "D"[^\d]*([\d\.,]+)', texto)
-    datos["rubro_d"] = float(match_rubro_d.group(1).replace(",", "")) if match_rubro_d else 0.0
-
-    match_total = re.search(r"Total General a Depositar\s*([\d\.,]+)", texto)
-    datos["total_general"] = float(match_total.group(1).replace(",", "")) if match_total else 0.0
+    datos.update(_extraer_actos_y_rubros(texto))
 
     # Observaciones via regex en texto plano
     # Se detiene en: doble salto de linea, "LA" (siguiente seccion), "LEY N" (tabla),
@@ -245,7 +310,11 @@ def extraer_con_regex(texto, nombre_archivo):
     datos["observaciones"] = limpiar_observaciones(match_obs.group(1)) if match_obs else ""
 
     if procesar_observaciones:
-        datos["observaciones_pln"] = procesar_observaciones(datos.get("observaciones", ""))
+        # Se pasa la fecha del acto para que la cotizacion USD use el dia habil
+        # anterior a la fecha de la DJ (excluye sabados, domingos y feriados)
+        datos["observaciones_pln"] = procesar_observaciones(
+            datos.get("observaciones", ""), datos.get("fecha_acto")
+        )
     elif nlp:
         doc_nlp = nlp(texto[:5000])
         observaciones = []
@@ -341,17 +410,16 @@ def extraer_espacial(ruta_pdf, nombre_archivo):
     else:
         datos["fecha_vto"] = "No encontrado"
 
-    # Arancel TIP → debajo
-    tip_line = value_below(lines, "Arancel TIP")
-    tip_text = _n(tip_line)
-    if tip_text:
-        nums_tip = re.findall(r"[\d\.,]+", tip_text)
-        if nums_tip:
-            datos["arancel_tip"] = float(nums_tip[0].replace(",", ""))
-        else:
-            datos["arancel_tip"] = 0.0
-    else:
-        datos["arancel_tip"] = 0.0
+    def _monto_debajo(label):
+        val = _n(value_below(lines, label))
+        if not val:
+            return 0.0
+        nums = re.findall(r"[\d\.,]+", val)
+        return _parse_monto_pdf(nums[0]) if nums else 0.0
+
+    # Hon. Fact. y Arancel TIP → debajo
+    datos["hon_fact"] = _monto_debajo("Hon. Fact")
+    datos["arancel_tip"] = _monto_debajo("Arancel TIP")
 
     # Observaciones → texto debajo de la etiqueta (puede ser multilinea)
     # Usa x_margin_extra=200 porque el campo Observaciones es de ancho completo
@@ -360,8 +428,8 @@ def extraer_espacial(ruta_pdf, nombre_archivo):
     obs_raw = _n(obs_line) or ""
 
     # Post-procesar: si el texto capturado es la fila "LEY N°..." (tabla debajo de
-    # Observaciones) o "0" / "0.00", tratar como vacio
-    if re.match(r'^LEY\s+N', obs_raw, re.IGNORECASE) or obs_raw in ("0", "0.00"):
+    # Observaciones) o "0" / "0.00" / "0,00", tratar como vacio
+    if re.match(r'^LEY\s+N', obs_raw, re.IGNORECASE) or obs_raw in ("0", "0.00", "0,00"):
         obs_raw = ""
     datos["observaciones"] = obs_raw
 
@@ -376,49 +444,18 @@ def extraer_espacial(ruta_pdf, nombre_archivo):
         )
         obs_regex = limpiar_observaciones(match_obs.group(1)) if match_obs else ""
         # Usar regex solo si obtuvo texto real (no "0", "Plan Pago" solitario, etc.)
-        if obs_regex and obs_regex not in ("0", "0.00") and obs_regex.lower() != "plan pago":
+        if obs_regex and obs_regex not in ("0", "0.00", "0,00") and obs_regex.lower() != "plan pago":
             datos["observaciones"] = obs_regex
 
-    # Actos
-    resumen_actos = []
-    for line_text in texto_legacy.split("\n"):
-        match_inicio = re.search(r"^(\d{4})\s*-\s*(.*)", line_text.strip())
-        if match_inicio:
-            codigo = match_inicio.group(1)
-            resto = match_inicio.group(2)
-            montos = re.findall(r"(\d+\.\d+)", resto)
-            monto_final = montos[0] if montos else "0.00"
-            desc_limpia = re.split(r"\d+\.\d+", resto)[0].strip()
-            resumen_actos.append({"codigo": codigo, "descripcion": desc_limpia, "monto": float(monto_final)})
-
-    datos["actos_resumen"] = resumen_actos
-    datos["actos_resumen_str"] = " ; ".join(
-        [f"{a['codigo']}|{a['descripcion']}|{a['monto']:.2f}" for a in resumen_actos]
-    )
-
-    # Rubros
-    matches_rubro_a = re.findall(
-        r"([\d\.,]+)[\s]*Total Rubro \"A\"|Total Rubro \"A\"[^\d]*([\d\.,]+)",
-        texto_legacy, re.IGNORECASE,
-    )
-    numeros_a = [m[0] or m[1] for m in matches_rubro_a if m[0] or m[1]]
-    datos["rubro_a"] = float(numeros_a[-1].replace(",", "")) if numeros_a else 0.0
-
-    match_rubro_b = re.search(r'Total Rubro "B"[^\d]*([\d\.,]+)', texto_legacy)
-    datos["rubro_b"] = float(match_rubro_b.group(1).replace(",", "")) if match_rubro_b else 0.0
-
-    match_rubro_c = re.search(r'Rubro "C"[^\d]*([\d\.,]+)', texto_legacy)
-    datos["rubro_c"] = float(match_rubro_c.group(1).replace(",", "")) if match_rubro_c else 0.0
-
-    match_rubro_d = re.search(r'Rubro "D"[^\d]*([\d\.,]+)', texto_legacy)
-    datos["rubro_d"] = float(match_rubro_d.group(1).replace(",", "")) if match_rubro_d else 0.0
-
-    match_total = re.search(r"Total General a Depositar\s*([\d\.,]+)", texto_legacy)
-    datos["total_general"] = float(match_total.group(1).replace(",", "")) if match_total else 0.0
+    datos.update(_extraer_actos_y_rubros(texto_legacy))
 
     # Observaciones PLN
     if procesar_observaciones:
-        datos["observaciones_pln"] = procesar_observaciones(datos.get("observaciones", ""))
+        # Se pasa la fecha del acto para que la cotizacion USD use el dia habil
+        # anterior a la fecha de la DJ (excluye sabados, domingos y feriados)
+        datos["observaciones_pln"] = procesar_observaciones(
+            datos.get("observaciones", ""), datos.get("fecha_acto")
+        )
     elif nlp:
         doc_nlp = nlp(texto_legacy[:5000])
         observaciones = []

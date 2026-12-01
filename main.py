@@ -196,3 +196,28 @@ async def health_check():
         "version": "2.0.0",
         "timestamp": datetime.now().isoformat(),
     }
+
+
+# ==========================================
+# ENDPOINT DE PRUEBA - PLN OBSERVACIONES
+# ==========================================
+
+class PLNTestRequest(BaseModel):
+    texto: str
+    fecha_dj: Optional[str] = None
+
+
+@app.post("/api/test-pln")
+async def test_pln(request: PLNTestRequest):
+    """
+    Endpoint de prueba para el módulo de PLN de observaciones.
+    Recibe un texto de observaciones y devuelve el análisis completo.
+    """
+    from pln_processor import procesar_observaciones
+
+    resultado = procesar_observaciones(request.texto, request.fecha_dj)
+    return {
+        "status": "success",
+        "input": request.texto,
+        "resultado_pln": resultado,
+    }

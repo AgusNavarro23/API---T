@@ -371,6 +371,7 @@ def validar_aranceles_con_fuzzy(row, aranceles):
     )
 
     arancel_pagado = float(row.get("arancel_tip", 0.0))
+    hon_fact = float(row.get("hon_fact") or 0.0)
     diferencia = arancel_pagado - total_calculado
 
     # Tolerancia de redondeo: diferencia <= 0.1 se considera cero
@@ -386,6 +387,10 @@ def validar_aranceles_con_fuzzy(row, aranceles):
         msg_ara = f"Arancel(es) no cargado(s) en la Base de Datos: {'; '.join(sin_match_descripciones)}."
         hay_error = True
         return hay_error, total_calculado, msg_ara, nivel_riesgo, detalles_arancel
+
+    # ── Regla Hon. Fact. == Arancel TIP → válido (VERDE) omitiendo comparación contra cálculo teórico ──
+    if hon_fact > 0 and abs(hon_fact - arancel_pagado) <= 0.1:
+        return False, total_calculado, "", "VERDE", detalles_arancel
 
     if diferencia > 0 and total_calculado > 0:
         explicacion_adicionales = False
