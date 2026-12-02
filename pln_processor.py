@@ -22,6 +22,12 @@ try:
 except ImportError:
     BeautifulSoup = None
 
+try:
+    import spacy
+    _NLP_SPACY = spacy.load("es_core_news_sm")
+except Exception:
+    _NLP_SPACY = None
+
 
 # ─────────────────────────────────────────────────────
 # CONSTANTES Y DICCIONARIOS
@@ -116,7 +122,7 @@ SINONIMOS_JURIDICOS = {
     "depósito": "DEPOSITO",
     "deposito": "DEPOSITO",
     " fianza": "FIANZA",
-    "fi": "FIANZA",
+    "fianza": "FIANZA",
     "hipoteca": "HIPOTECA",
     "prenda": "PRENDA",
     "anticresis": "ANTICRESIS",
@@ -136,7 +142,6 @@ PATRONES_MONEDA = {
         r"(?:U\$S|U\.S\$|US\$|USD|d[oó]lar(?:es)?|D[OÓ]LAR(?:ES)?)\s*[:\s]?\s*([\d\.,]+)",
         r"([\d\.,]+)\s*(?:U\$S|U\.S\$|US\$|USD|d[oó]lar(?:es)?|D[OÓ]LAR(?:ES)?)",
         r"(?:pesos\s+d[oó]lares|dolares)\s*[:\s]?\s*([\d\.,]+)",
-        r"(?:Dolar)",
     ],
     "EUR": [
         r"(?:EUR|euro(?:s)?|EURO(?:S)?|€)\s*[:\s]?\s*([\d\.,]+)",
@@ -545,8 +550,9 @@ def buscar_con_fuzzy(texto: str, diccionario: dict, umbral: float = 0.6) -> tupl
     mejor_score = 0.0
 
     for clave, valor in diccionario.items():
-        # Primero intentar coincidencia exacta o contenido
-        if clave in texto_lower:
+        # Primero intentar coincidencia exacta o por palabra completa
+        clave_norm = clave.strip()
+        if clave_norm and re.search(r"\b" + re.escape(clave_norm) + r"\b", texto_lower):
             return clave, valor, 1.0
 
         # Luego fuzzy matching
@@ -819,6 +825,40 @@ def detectar_montos_moneda_extranjera(texto: str, fecha_dj: str = None) -> list:
 # EJE 3: EXTRACCIÓN DE MULTIPLICADORES PARAMÉTRICOS
 # ─────────────────────────────────────────────────────
 
+def _extraer_multiplicador_spacy(ventana: str, keywords_cantidad: list, ventana_inicio: int, entidad: str) -> dict | None:
+    """Usa el analizador sintáctico de dependencias de SpaCy (si está disponible) para cuantificadores."""
+    if _NLP_SPACY is None:
+        return None
+    try:
+        doc = _NLP_SPACY(ventana)
+        kw_set = {k.lower() for k in keywords_cantidad}
+        for token in doc:
+            if token.text.lower() in kw_set or token.lemma_.lower() in kw_set:
+                # Buscar hijos directos o token inmediato previo con cuantificador numérico
+                candidatos = list(token.children)
+                if token.i > 0:
+                    candidatos.append(doc[token.i - 1])
+                if token.i + 1 < len(doc):
+                    candidatos.append(doc[token.i + 1])
+                for cand in candidatos:
+                    if cand.pos_ in ("NUM", "DET") or cand.dep_ in ("nummod", "det"):
+                        cant = texto_a_numero(cand.text)
+                        if cant > 0:
+                            return {
+                                "entidad": entidad,
+                                "cantidad_extraida": cant,
+                                "fuente": f"{cand.text} {token.text}",
+                                "posicion_texto": (
+                                    ventana_inicio + min(cand.idx, token.idx),
+                                    ventana_inicio + max(cand.idx + len(cand.text), token.idx + len(token.text)),
+                                ),
+                                "ventana_texto": ventana.strip(),
+                            }
+    except Exception:
+        return None
+    return None
+
+
 def extraer_multiplicadores(texto: str, intencion_detectada: str = None) -> dict:
     """
     Extrae multiplicadores paramétricos por adyacencia semántica.
@@ -867,7 +907,12 @@ def extraer_multiplicadores(texto: str, intencion_detectada: str = None) -> dict
         ventana = texto[ventana_inicio:ventana_fin]
         ventana_lower = ventana.lower()
 
-        # Buscar keywords de cantidad en la ventana
+        # 1. Intentar extracción sintáctica con SpaCy (dependencias / POS)
+        spacy_res = _extraer_multiplicador_spacy(ventana, config["keywords_cantidad"], ventana_inicio, entidad)
+        if spacy_res and spacy_res.get("cantidad_extraida", 0) > 0:
+            return spacy_res
+
+        # 2. Fallback por ventana y adyacencia regex
         for keyword in config["keywords_cantidad"]:
             keyword_match = re.search(
                 r"\b" + re.escape(keyword.lower()) + r"\b",

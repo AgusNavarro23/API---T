@@ -18,8 +18,25 @@ except ImportError:
 # FUNCIONES ESPACIALES (Bounding Boxes)
 # ─────────────────────────────────────────────
 
+def _reconstruir_spans_topologicos(spans, umbral_pt=3.0):
+    """Reconstruye texto de spans aplicando proximidad topológica (< 3 pt) para caracteres/palabras fragmentadas."""
+    if not spans:
+        return ""
+    spans_ord = sorted(spans, key=lambda s: s["bbox"][0])
+    partes = [spans_ord[0]["text"]]
+    prev_x1 = spans_ord[0]["bbox"][2]
+    for sp in spans_ord[1:]:
+        dx = sp["bbox"][0] - prev_x1
+        txt = sp["text"]
+        if dx >= umbral_pt and partes[-1] and not partes[-1].endswith(" ") and txt and not txt.startswith(" "):
+            partes.append(" ")
+        partes.append(txt)
+        prev_x1 = max(prev_x1, sp["bbox"][2])
+    return "".join(partes).strip()
+
+
 def get_spatial_lines(page):
-    """Devuelve lista de {texto, x0, y0, x1, y1} ordenada por posicion."""
+    """Devuelve lista de {texto, x0, y0, x1, y1} ordenada por posicion con reconstruccion topologica."""
     items = []
     blocks = page.get_text("dict")["blocks"]
     for b in blocks:
@@ -27,11 +44,37 @@ def get_spatial_lines(page):
             continue
         for line in b["lines"]:
             x0, y0, x1, y1 = line["bbox"]
-            text = "".join(span["text"] for span in line["spans"]).strip()
+            text = _reconstruir_spans_topologicos(line.get("spans", []))
             if text:
                 items.append({"texto": text, "x0": x0, "y0": y0, "x1": x1, "y1": y1})
     items.sort(key=lambda i: (i["y0"], i["x0"]))
     return items
+
+
+def verificar_pdf_nativo(ruta_pdf):
+    """
+    Valida que el archivo tenga firma %PDF-, sea legible por PyMuPDF y contenga capa de texto nativa.
+    Retorna (es_valido: bool, motivo_error: str | None).
+    """
+    try:
+        with open(ruta_pdf, "rb") as f:
+            header = f.read(5)
+        if header != b"%PDF-":
+            return False, "Archivo corrupto o sin firma %PDF- valida."
+
+        doc = fitz.open(ruta_pdf)
+        if len(doc) == 0:
+            doc.close()
+            return False, "El PDF no contiene paginas."
+
+        tiene_texto = any(bool(page.get_text("text").strip()) for page in doc)
+        doc.close()
+        if not tiene_texto:
+            return False, "PDF escaneado o sin capa de texto nativa (requiere OCR/revision manual)."
+
+        return True, None
+    except Exception as e:
+        return False, f"Error estructural al abrir PDF: {e}"
 
 
 def _find_label(lines, texto_buscar):
